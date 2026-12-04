@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Canvas Launch Pad</string>
+    <string name="nav_launch_pad">Launch Pad</string>
+    <string name="nav_calendar">Calendar</string>
+    <string name="nav_recordings">Recordings</string>
+    <string name="nav_portals">Portals</string>
+    <string name="action_connect_canvas">Connect Canvas</string>
+    <string name="action_authorize_canvas">Authorize with Canvas</string>
+    <string name="action_check_connection">Check Connection</string>
+    <string name="action_logout">Logout</string>
+    <string name="action_sync">Sync</string>
+    <string name="action_edit">Edit</string>
+    <string name="action_done">Done</string>
+    <string name="action_reset_layout">Reset Layout</string>
+    <string name="action_add_widget">Add Widget</string>
+    <string name="action_ring_bell">Ring Bell (15s)</string>
+    <string name="action_stop_bell">Stop Bell</string>
+    <string name="cd_toggle_theme">Toggle dark mode</string>
+    <string name="cd_open_inbox">Open Canvas Inbox</string>
+    <string name="cd_dismiss">Dismiss</string>
+    <string name="cd_refresh">Refresh</string>
+</resources>

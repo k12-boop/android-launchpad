@@ -1,0 +1,10 @@
+{
+  "name": "Canvas Launch Pad",
+  "description": "A customizable student Canvas LMS dashboard inspired by K12 Launch Pad, powered by Canvas Developer Keys (OAuth 2.0) and real-time Canvas REST API sync.",
+  "requestFramePermissions": [
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
