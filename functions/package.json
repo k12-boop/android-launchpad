@@ -1,0 +1,21 @@
+{
+  "name": "canvas-launch-pad-functions",
+  "description": "Production Firebase Cloud Functions backend proxy for Canvas LMS OAuth/REST API, BigBlueButton signing, and IP-logged feedback ingestion.",
+  "scripts": {
+    "build": "tsc",
+    "serve": "npm run build && firebase emulators:start --only functions",
+    "deploy": "firebase deploy --only functions"
+  },
+  "engines": {
+    "node": "20"
+  },
+  "main": "lib/index.js",
+  "dependencies": {
+    "firebase-admin": "^13.2.0",
+    "firebase-functions": "^6.3.2"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.3"
+  },
+  "private": true
+}

@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Feedback
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Mail
 import androidx.compose.material.icons.filled.NotificationsActive
@@ -60,6 +61,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,12 +76,18 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.firebase.FeedbackRepository
 import com.example.data.model.CanvasPlannerItem
 import com.example.data.model.PortalRoute
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.auth
 import com.example.ui.components.AddWidgetModal
+import com.example.ui.components.ConnectCanvasDialog
 import com.example.ui.components.CourseDetailSheet
 import com.example.ui.components.CreateEventDialog
 import com.example.ui.components.EventTargetOption
+import com.example.ui.components.FeedbackDialog
 import com.example.ui.screens.AdminPortalScreen
 import com.example.ui.screens.CalendarScreen
 import com.example.ui.screens.CoachPortalScreen
@@ -119,10 +127,24 @@ private fun LaunchPadShell(
     var replaceTargetId by remember { mutableStateOf<String?>(null) }
     var portalsMenuOpen by remember { mutableStateOf(false) }
     var calendarScheduleOpen by remember { mutableStateOf(false) }
+    var feedbackDialogOpen by remember { mutableStateOf(false) }
+    var connectDialogOpen by remember { mutableStateOf(false) }
+    var currentFirebaseUser by remember { mutableStateOf(Firebase.auth.currentUser) }
+
+    DisposableEffect(Unit) {
+        val listener = FirebaseAuth.AuthStateListener { auth ->
+            currentFirebaseUser = auth.currentUser
+        }
+        Firebase.auth.addAuthStateListener(listener)
+        onDispose {
+            Firebase.auth.removeAuthStateListener(listener)
+        }
+    }
 
     val roles = state.dashboard?.roles ?: state.config?.roles
     val isTeacher = roles?.isTeacher == true
-    val isAdmin = roles?.isAdmin == true
+    val isFirebaseAdmin = FeedbackRepository.isVerifiedAdmin(currentFirebaseUser)
+    val isAdmin = roles?.isAdmin == true || isFirebaseAdmin
     val isCoachAutoRedirect = roles?.isCoach == true && !isTeacher && !isAdmin
     val hasStaffPortals = isTeacher || isAdmin
     val homeRoute = if (isCoachAutoRedirect) PortalRoute.COACH else PortalRoute.STUDENT
@@ -152,12 +174,9 @@ private fun LaunchPadShell(
                 LaunchPadTopBar(
                     state = state,
                     onGoHome = { viewModel.navigate(homeRoute) },
+                    onOpenFeedback = { feedbackDialogOpen = true },
                     onToggleDarkMode = { viewModel.toggleDarkMode() },
-                    onAuthorizeCanvas = {
-                        viewModel.buildOAuthAuthorizeUrl().onSuccess { url ->
-                            SafeUrlHelper.openExternalUrl(context, url)
-                        }
-                    },
+                    onConnectCanvas = { connectDialogOpen = true },
                     onDisconnectCanvas = { viewModel.disconnectCanvas() },
                 )
             },
@@ -408,6 +427,7 @@ private fun LaunchPadShell(
                                 recordings = state.recordings,
                                 loading = state.loadingPortal,
                                 connected = state.config?.authenticated == true,
+                                isFirebaseAdmin = isFirebaseAdmin,
                                 onRefresh = { viewModel.loadPortalForRoute(PortalRoute.ADMIN) },
                                 onCreateEvent = { payload, cb -> viewModel.createClassConnectEvent(payload, cb) },
                                 onDeleteEvent = { ev, scope -> viewModel.deleteClassConnectEvent(ev, scope) },
@@ -476,14 +496,38 @@ private fun LaunchPadShell(
             onDismiss = { calendarScheduleOpen = false },
         )
     }
+
+    if (feedbackDialogOpen) {
+        FeedbackDialog(
+            activeScreen = state.route.name,
+            onDismiss = { feedbackDialogOpen = false },
+        )
+    }
+
+    if (connectDialogOpen) {
+        ConnectCanvasDialog(
+            initialCanvasDomain = state.config?.canvasDomain,
+            hasOAuth = state.config?.hasOAuth == true,
+            onOAuthConnect = {
+                viewModel.buildOAuthAuthorizeUrl().onSuccess { url ->
+                    SafeUrlHelper.openExternalUrl(context, url)
+                }
+            },
+            onTokenConnect = { url, token, cb ->
+                viewModel.connectCanvasWithToken(url, token, cb)
+            },
+            onDismiss = { connectDialogOpen = false },
+        )
+    }
 }
 
 @Composable
 private fun LaunchPadTopBar(
     state: LaunchPadUiState,
     onGoHome: () -> Unit,
+    onOpenFeedback: () -> Unit,
     onToggleDarkMode: () -> Unit,
-    onAuthorizeCanvas: () -> Unit,
+    onConnectCanvas: () -> Unit,
     onDisconnectCanvas: () -> Unit,
 ) {
     val lp = LocalLaunchPadColors.current
@@ -565,6 +609,17 @@ private fun LaunchPadTopBar(
                     }
                 }
 
+                IconButton(
+                    onClick = onOpenFeedback,
+                    modifier = Modifier.testTag("topbar_feedback_button"),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Feedback,
+                        contentDescription = "Send Feedback",
+                        tint = lp.accentBlue,
+                    )
+                }
+
                 // Sun / Moon theme toggle pill
                 Surface(
                     shape = RoundedCornerShape(999.dp),
@@ -595,7 +650,7 @@ private fun LaunchPadTopBar(
                     }
                 }
 
-                if (authenticated && state.config?.activeSessionType == "oauth") {
+                if (authenticated && (state.config?.activeSessionType == "oauth" || state.config?.activeSessionType == "personal")) {
                     IconButton(
                         onClick = onDisconnectCanvas,
                         modifier = Modifier.testTag("topbar_logout_button"),
@@ -606,9 +661,9 @@ private fun LaunchPadTopBar(
                             tint = lp.textSecondary,
                         )
                     }
-                } else if (!authenticated && state.config?.hasOAuth == true) {
+                } else if (!authenticated) {
                     TextButton(
-                        onClick = onAuthorizeCanvas,
+                        onClick = onConnectCanvas,
                         modifier = Modifier.testTag("topbar_connect_button"),
                     ) {
                         Text("Connect", color = lp.accentBlue, fontWeight = FontWeight.Bold)

@@ -45,6 +45,8 @@ class LaunchPadPreferences(private val context: Context) {
         private val KEY_OAUTH_ACCESS_TOKEN = stringPreferencesKey("oauth_access_token")
         private val KEY_OAUTH_REFRESH_TOKEN = stringPreferencesKey("oauth_refresh_token")
         private val KEY_OAUTH_EXPIRES_AT = longPreferencesKey("oauth_expires_at")
+        private val KEY_CANVAS_BASE_URL = stringPreferencesKey("user_canvas_base_url")
+        private val KEY_CANVAS_PERSONAL_TOKEN = stringPreferencesKey("user_canvas_personal_token")
         private val KEY_RECORDINGS = stringPreferencesKey("local_recordings_json")
         private val KEY_EVENTS = stringPreferencesKey("local_cc_events_json")
     }
@@ -131,6 +133,25 @@ class LaunchPadPreferences(private val context: Context) {
                 if (session.expiresAtMs != null) {
                     prefs[KEY_OAUTH_EXPIRES_AT] = session.expiresAtMs
                 }
+            }
+        }
+    }
+
+    suspend fun getUserCanvasConnection(): Pair<String, String>? {
+        val prefs = context.dataStore.data.first()
+        val url = prefs[KEY_CANVAS_BASE_URL]?.takeIf { it.isNotBlank() } ?: return null
+        val token = prefs[KEY_CANVAS_PERSONAL_TOKEN]?.takeIf { it.isNotBlank() } ?: return null
+        return url to token
+    }
+
+    suspend fun saveUserCanvasConnection(baseUrl: String?, token: String?) {
+        context.dataStore.edit { prefs ->
+            if (baseUrl.isNullOrBlank() || token.isNullOrBlank()) {
+                prefs.remove(KEY_CANVAS_BASE_URL)
+                prefs.remove(KEY_CANVAS_PERSONAL_TOKEN)
+            } else {
+                prefs[KEY_CANVAS_BASE_URL] = baseUrl.trim()
+                prefs[KEY_CANVAS_PERSONAL_TOKEN] = token.trim()
             }
         }
     }

@@ -326,6 +326,21 @@ class LaunchPadViewModel(application: Application) : AndroidViewModel(applicatio
         _uiState.update { it.copy(authError = err.message) }
     }
 
+    fun connectCanvasWithToken(
+        baseUrl: String,
+        token: String,
+        onResult: (Result<Unit>) -> Unit,
+    ) {
+        viewModelScope.launch {
+            val res = repository.connectWithPersonalToken(baseUrl, token)
+            if (res.isSuccess) {
+                hasAutoRouted = false
+                refreshAll()
+            }
+            onResult(res)
+        }
+    }
+
     fun handleDeepLink(uri: Uri) {
         if (uri.scheme != "canvaslaunchpad") return
         when (uri.host) {

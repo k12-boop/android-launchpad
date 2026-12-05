@@ -1,0 +1,135 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Assumed Data Model
+    // ===============================================================
+    //
+    // Collection: /feedback/{feedbackId}
+    // Document ID: Auto-generated Firestore document ID (alphanumeric/underscore/hyphen, 1..128 chars)
+    // Fields:
+    //   - userId: string (required, 1..128 chars; equals request.auth.uid for Google mode, or 'guest' for Without Google mode)
+    //   - submissionMode: string (required; 'google' or 'guest')
+    //   - submitterLabel: string (optional, <= 80 chars)
+    //   - ipAddress: string (required, 1..45 chars)
+    //   - category: string (required, one of: 'bug', 'feature', 'general', 'live_lesson')
+    //   - rating: int (required, 1..5)
+    //   - message: string (required, 5..1000 chars)
+    //   - appVersion: string (required, 1..32 chars)
+    //   - screen: string (optional, <= 64 chars)
+    //   - createdAt: timestamp (required, <= request.time)
+    //
+    // ===============================================================
+
+    // Default deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_-]+$');
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn() &&
+        'email' in request.auth.token &&
+        'email_verified' in request.auth.token &&
+        request.auth.token.email == 'hatsunemikufanhah@gmail.com' &&
+        request.auth.token.email_verified == true;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasValidFeedbackKeys(data) {
+      return data.keys().hasAll([
+        'userId',
+        'submissionMode',
+        'ipAddress',
+        'category',
+        'rating',
+        'message',
+        'appVersion',
+        'createdAt'
+      ]) && data.keys().hasOnly([
+        'userId',
+        'submissionMode',
+        'submitterLabel',
+        'ipAddress',
+        'category',
+        'rating',
+        'message',
+        'appVersion',
+        'screen',
+        'createdAt'
+      ]);
+    }
+
+    function isValidFeedbackBody(data) {
+      return (!('submitterLabel' in data) || (data.submitterLabel is string && data.submitterLabel.size() <= 80)) &&
+        data.ipAddress is string &&
+        data.ipAddress.size() >= 1 &&
+        data.ipAddress.size() <= 45 &&
+        data.category in ['bug', 'feature', 'general', 'live_lesson'] &&
+        data.rating is int &&
+        data.rating >= 1 &&
+        data.rating <= 5 &&
+        data.message is string &&
+        data.message.size() >= 5 &&
+        data.message.size() <= 1000 &&
+        data.appVersion is string &&
+        data.appVersion.size() >= 1 &&
+        data.appVersion.size() <= 32 &&
+        (!('screen' in data) || (data.screen is string && data.screen.size() <= 64)) &&
+        data.createdAt is timestamp &&
+        data.createdAt <= request.time;
+    }
+
+    function isValidGoogleFeedback(data) {
+      return isSignedIn() &&
+        data.userId is string &&
+        data.userId == request.auth.uid &&
+        data.userId.size() >= 1 &&
+        data.userId.size() <= 128 &&
+        data.submissionMode == 'google' &&
+        isValidFeedbackBody(data);
+    }
+
+    function isValidGuestFeedback(data) {
+      return data.userId == 'guest' &&
+        data.submissionMode == 'guest' &&
+        isValidFeedbackBody(data);
+    }
+
+    match /feedback/{feedbackId} {
+      // Only the submitting Google user or verified admin can read/list/delete.
+      // Guest submissions (userId == 'guest') are write-only for guests and readable/deletable ONLY by verified admins.
+      allow get: if isSignedIn() &&
+        isValidId(feedbackId) &&
+        (existing().userId == request.auth.uid || isBootstrapAdmin());
+
+      allow list: if isSignedIn() &&
+        (resource.data.userId == request.auth.uid || isBootstrapAdmin());
+
+      allow create: if isValidId(feedbackId) &&
+        hasValidFeedbackKeys(incoming()) &&
+        (isValidGoogleFeedback(incoming()) || isValidGuestFeedback(incoming()));
+
+      allow update: if false;
+
+      allow delete: if isSignedIn() &&
+        isValidId(feedbackId) &&
+        (existing().userId == request.auth.uid || isBootstrapAdmin());
+    }
+  }
+}

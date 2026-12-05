@@ -45,6 +45,21 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
+private data class ProxyConfigSnapshot(
+    val configured: Boolean = false,
+    val hasOAuth: Boolean = false,
+    val hasServerToken: Boolean = false,
+    val canvasBaseUrl: String? = null,
+    val clientId: String? = null,
+    val scopes: String = "",
+    val bbbConfigured: Boolean = false,
+)
+
+/**
+ * Production Canvas repository with zero private credentials bundled in the APK.
+ * All OAuth secret exchanges, server-token requests, and BigBlueButton signings route
+ * through BuildConfig.BACKEND_PROXY_URL (Firebase Cloud Functions).
+ */
 class CanvasApiRepository(
     private val prefs: LaunchPadPreferences,
     private val bbbClient: BigBlueButtonClient = BigBlueButtonClient(),
@@ -56,23 +71,87 @@ class CanvasApiRepository(
     companion object {
         const val ANDROID_REDIRECT_URI = "canvaslaunchpad://auth/callback"
         private const val TOKEN_REFRESH_BUFFER_MS = 120_000L
+        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
     }
 
     @Volatile
     private var pendingOAuthState: String? = null
 
-    fun getValidatedCanvasBaseUrl(): String? {
-        val raw = BuildConfig.CANVAS_BASE_URL.trim()
+    @Volatile
+    private var cachedProxyConfig: ProxyConfigSnapshot = ProxyConfigSnapshot()
+
+    @Volatile
+    private var cachedUserBaseUrl: String? = null
+
+    private fun getProxyBaseUrl(): String? =
+        BuildConfig.BACKEND_PROXY_URL.trim().trimEnd('/').takeIf {
+            it.startsWith("https://") || it.startsWith("http://")
+        }
+
+    fun normalizeCanvasUrl(rawInput: String): String? {
+        val raw = rawInput.trim()
         if (raw.isEmpty()) return null
         val withScheme = if (raw.startsWith("http://") || raw.startsWith("https://")) raw else "https://$raw"
         return try {
             val uri = Uri.parse(withScheme)
-            val host = uri.host?.takeIf { it.contains(".") } ?: return null
+            val host = uri.host?.lowercase()?.takeIf { it.contains(".") } ?: return null
+            if (host == "localhost" ||
+                host.startsWith("127.") ||
+                host.startsWith("10.") ||
+                host.startsWith("192.168.") ||
+                host.startsWith("169.254.") ||
+                host == "::1"
+            ) {
+                return null
+            }
             "https://$host"
         } catch (_: Exception) {
             null
         }
     }
+
+    fun getValidatedCanvasBaseUrl(): String? {
+        val raw = (cachedUserBaseUrl ?: cachedProxyConfig.canvasBaseUrl ?: BuildConfig.CANVAS_BASE_URL).trim()
+        return normalizeCanvasUrl(raw)
+    }
+
+    suspend fun connectWithPersonalToken(rawBaseUrl: String, rawToken: String): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            val baseUrl = normalizeCanvasUrl(rawBaseUrl)
+                ?: return@withContext Result.failure(
+                    IllegalArgumentException("Enter a valid school Canvas domain (for example, myschool.instructure.com).")
+                )
+            val token = rawToken.trim()
+            if (token.length < 10) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("Enter a valid Canvas access token.")
+                )
+            }
+
+            val req = Request.Builder()
+                .url("$baseUrl/api/v1/users/self/profile")
+                .header("Authorization", "Bearer $token")
+                .header("Accept", "application/json")
+                .build()
+
+            try {
+                http.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val msg = when (resp.code) {
+                            401 -> "Invalid or expired Canvas access token."
+                            404 -> "Canvas API was not found at $baseUrl."
+                            else -> "Canvas rejected the connection (HTTP ${resp.code})."
+                        }
+                        return@withContext Result.failure(IllegalStateException(msg))
+                    }
+                    cachedUserBaseUrl = baseUrl
+                    prefs.saveUserCanvasConnection(baseUrl, token)
+                    Result.success(Unit)
+                }
+            } catch (e: Exception) {
+                Result.failure(IllegalStateException("Could not reach $baseUrl. Check the school URL and your connection."))
+            }
+        }
 
     fun getRedirectUri(): String {
         val pub = BuildConfig.PUBLIC_APP_URL.trim().trimEnd('/')
@@ -83,31 +162,55 @@ class CanvasApiRepository(
         }
     }
 
-    private fun hasOAuthConfig(): Boolean =
-        getValidatedCanvasBaseUrl() != null &&
-            BuildConfig.CANVAS_CLIENT_ID.trim().isNotEmpty() &&
-            BuildConfig.CANVAS_CLIENT_SECRET.trim().isNotEmpty()
-
-    private fun getPersonalToken(): String? =
-        BuildConfig.CANVAS_ACCESS_TOKEN.trim().takeIf { it.isNotEmpty() }
+    private fun fetchProxyConfig(): ProxyConfigSnapshot {
+        val proxyUrl = getProxyBaseUrl() ?: return ProxyConfigSnapshot()
+        return try {
+            val req = Request.Builder()
+                .url("$proxyUrl/canvas/config")
+                .header("Accept", "application/json")
+                .build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return ProxyConfigSnapshot()
+                val json = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
+                ProxyConfigSnapshot(
+                    configured = json.optBoolean("configured", false),
+                    hasOAuth = json.optBoolean("hasOAuth", false),
+                    hasServerToken = json.optBoolean("hasPersonalToken", false),
+                    canvasBaseUrl = json.optString("canvasBaseUrl").takeIf { it.isNotBlank() },
+                    clientId = json.optString("clientId").takeIf { it.isNotBlank() },
+                    scopes = json.optString("scopes", ""),
+                    bbbConfigured = json.optBoolean("bbbConfigured", false),
+                )
+            }
+        } catch (_: Exception) {
+            ProxyConfigSnapshot()
+        }
+    }
 
     suspend fun getConfigStatus(): CanvasConfigStatus = withContext(Dispatchers.IO) {
+        val proxyCfg = fetchProxyConfig()
+        cachedProxyConfig = proxyCfg
+
+        val userConn = prefs.getUserCanvasConnection()
+        cachedUserBaseUrl = userConn?.first
+
         val baseUrl = getValidatedCanvasBaseUrl()
         val domain = baseUrl?.let { Uri.parse(it).host }
-        val hasOAuth = hasOAuthConfig()
-        val hasPersonal = getPersonalToken() != null
-        val configured = baseUrl != null && (hasOAuth || hasPersonal)
+        val hasOAuth = proxyCfg.hasOAuth
+        val hasServerToken = proxyCfg.hasServerToken
+        val hasUserPersonal = userConn != null
+        val configured = baseUrl != null && (hasOAuth || hasServerToken || hasUserPersonal)
         val oauthSession = prefs.getOAuthSession()
-        val activeToken = oauthSession?.accessToken ?: getPersonalToken()
-        val authenticated = baseUrl != null && !activeToken.isNullOrBlank()
+        val authenticated = baseUrl != null && (oauthSession != null || hasUserPersonal || hasServerToken)
         val activeSessionType = when {
             oauthSession != null -> "oauth"
-            hasPersonal -> "token"
+            hasUserPersonal -> "personal"
+            hasServerToken -> "token"
             else -> "none"
         }
         val authMode = when {
             hasOAuth -> "oauth"
-            hasPersonal -> "token"
+            hasUserPersonal || hasServerToken -> "token"
             else -> "unconfigured"
         }
 
@@ -115,8 +218,8 @@ class CanvasApiRepository(
         var schoolName: String? = null
 
         if (authenticated && baseUrl != null) {
-            val token = resolveValidAccessToken(baseUrl)
-            if (token != null) {
+            val token = resolveValidAccessToken()
+            if (token != null || hasServerToken) {
                 val coursesArr = runCatching {
                     canvasGetArray(baseUrl, "/api/v1/courses?enrollment_state=active&include[]=account&per_page=50", token)
                 }.getOrNull() ?: JSONArray()
@@ -136,7 +239,7 @@ class CanvasApiRepository(
         CanvasConfigStatus(
             configured = configured,
             hasOAuth = hasOAuth,
-            hasPersonalToken = hasPersonal,
+            hasPersonalToken = hasUserPersonal || hasServerToken,
             authMode = authMode,
             authenticated = authenticated,
             activeSessionType = activeSessionType,
@@ -144,28 +247,27 @@ class CanvasApiRepository(
             canvasBaseUrl = baseUrl,
             schoolName = schoolName,
             redirectUri = getRedirectUri(),
-            bbbConfigured = bbbClient.getValidatedConfig() != null,
+            bbbConfigured = proxyCfg.bbbConfigured,
             roles = roles,
         )
     }
 
     fun buildOAuthAuthorizeUrl(): String {
         val baseUrl = getValidatedCanvasBaseUrl()
-            ?: throw IllegalStateException("CANVAS_BASE_URL is not configured.")
-        val clientId = BuildConfig.CANVAS_CLIENT_ID.trim()
+            ?: throw IllegalStateException("Canvas backend is not configured yet.")
+        val clientId = cachedProxyConfig.clientId?.trim().orEmpty()
         if (clientId.isEmpty()) {
-            throw IllegalStateException("CANVAS_CLIENT_ID is not configured.")
+            throw IllegalStateException("Canvas OAuth is not configured on the backend.")
         }
         val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val state = bytes.joinToString("") { "%02x".format(it) }
         pendingOAuthState = state
 
-        val redirectUri = ANDROID_REDIRECT_URI
-        val scopes = BuildConfig.CANVAS_SCOPES.trim()
+        val scopes = cachedProxyConfig.scopes.trim()
         val builder = Uri.parse("$baseUrl/login/oauth2/auth").buildUpon()
             .appendQueryParameter("client_id", clientId)
             .appendQueryParameter("response_type", "code")
-            .appendQueryParameter("redirect_uri", redirectUri)
+            .appendQueryParameter("redirect_uri", ANDROID_REDIRECT_URI)
             .appendQueryParameter("state", state)
         if (scopes.isNotEmpty()) {
             builder.appendQueryParameter("scope", scopes)
@@ -186,22 +288,17 @@ class CanvasApiRepository(
         }
         pendingOAuthState = null
 
-        val baseUrl = getValidatedCanvasBaseUrl()
-            ?: return@withContext Result.failure(IllegalStateException("CANVAS_BASE_URL is not configured."))
-        val clientId = BuildConfig.CANVAS_CLIENT_ID.trim()
-        val clientSecret = BuildConfig.CANVAS_CLIENT_SECRET.trim()
+        val proxyUrl = getProxyBaseUrl()
+            ?: return@withContext Result.failure(IllegalStateException("Backend proxy URL is not configured."))
 
-        val form = FormBody.Builder()
-            .add("grant_type", "authorization_code")
-            .add("client_id", clientId)
-            .add("client_secret", clientSecret)
-            .add("redirect_uri", ANDROID_REDIRECT_URI)
-            .add("code", code)
-            .build()
+        val payload = JSONObject().apply {
+            put("code", code)
+            put("redirectUri", ANDROID_REDIRECT_URI)
+        }.toString()
 
         val req = Request.Builder()
-            .url("$baseUrl/login/oauth2/token")
-            .post(form)
+            .url("$proxyUrl/canvas/oauth/exchange")
+            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
             .build()
 
@@ -233,7 +330,9 @@ class CanvasApiRepository(
     }
 
     suspend fun disconnectSession() {
+        cachedUserBaseUrl = null
         prefs.saveOAuthSession(null)
+        prefs.saveUserCanvasConnection(null, null)
     }
 
     suspend fun fetchDashboard(): CanvasDashboardData = withContext(Dispatchers.IO) {
@@ -302,16 +401,11 @@ class CanvasApiRepository(
             itemsMap.putIfAbsent(ev.id, ev)
         }
 
-        // Merge locally scheduled Live Lesson events
         val storedEvents = prefs.loadStoredEvents()
         val courseIds = courses.map { it.id }.toSet()
         for (stored in storedEvents) {
             if (stored.courseId == null || stored.courseId in courseIds || roles.isTeacher || roles.isAdmin) {
-                itemsMap[stored.id] = stored.toPlannerItem(
-                    bbbClient = bbbClient,
-                    participantName = profile.name.ifBlank { "Student" },
-                    isModerator = roles.isTeacher || roles.isAdmin,
-                )
+                itemsMap[stored.id] = stored.toPlannerItem()
             }
         }
 
@@ -480,11 +574,7 @@ class CanvasApiRepository(
         }
 
         prefs.loadStoredEvents().forEach { stored ->
-            eventsMap[stored.id] = stored.toPlannerItem(
-                bbbClient = bbbClient,
-                participantName = profile.name.ifBlank { "Instructor" },
-                isModerator = true,
-            )
+            eventsMap[stored.id] = stored.toPlannerItem()
         }
 
         TeacherPortalData(
@@ -492,7 +582,7 @@ class CanvasApiRepository(
             canvasBaseUrl = baseUrl,
             teacherName = profile.shortName.ifBlank { profile.name },
             isTeacherRole = courses.isNotEmpty(),
-            bbbConfigured = bbbClient.getValidatedConfig() != null,
+            bbbConfigured = cachedProxyConfig.bbbConfigured,
             courses = courses,
             events = eventsMap.values.sortedBy { it.startAt ?: it.dueAt ?: "9999" },
         )
@@ -584,11 +674,7 @@ class CanvasApiRepository(
 
         val eventsMap = linkedMapOf<String, CanvasPlannerItem>()
         prefs.loadStoredEvents().forEach { stored ->
-            eventsMap[stored.id] = stored.toPlannerItem(
-                bbbClient = bbbClient,
-                participantName = profile.name.ifBlank { "Administrator" },
-                isModerator = true,
-            )
+            eventsMap[stored.id] = stored.toPlannerItem()
         }
 
         AdminPortalData(
@@ -596,7 +682,7 @@ class CanvasApiRepository(
             canvasBaseUrl = baseUrl,
             adminName = profile.shortName.ifBlank { profile.name },
             isAdminRole = rootAccounts.isNotEmpty(),
-            bbbConfigured = bbbClient.getValidatedConfig() != null,
+            bbbConfigured = cachedProxyConfig.bbbConfigured,
             rootAccounts = rootAccounts,
             subAccounts = subAccounts,
             courses = courses,
@@ -618,9 +704,9 @@ class CanvasApiRepository(
                 else -> "course_${payload.targetId}"
             }
             val courseId = if (payload.targetType == "course") payload.targetId.toLongOrNull() else null
-            val bbbConfig = bbbClient.getValidatedConfig()
             val seriesId = if (payload.occurrences.size > 1) "ser-${UUID.randomUUID().toString().take(8)}" else null
             val guestToken = if (payload.guestEnabled) "gst-${UUID.randomUUID().toString().replace("-", "").take(12)}" else null
+            val stableRoomKey = seriesId ?: "room-${UUID.randomUUID().toString().take(12)}"
 
             val occurrences = if (payload.occurrences.isNotEmpty()) {
                 payload.occurrences
@@ -630,15 +716,12 @@ class CanvasApiRepository(
 
             var bbbCreated = false
             var bbbError: String? = null
+            var moderatorJoinUrl: String? = payload.meetingUrl
             var canvasSynced = true
             var canvasSyncNote: String? = null
 
             val createdStored = mutableListOf<StoredClassConnectEvent>()
             val existing = prefs.loadStoredEvents().toMutableList()
-
-            val sharedRoom = if (payload.meetingType == "bbb" && bbbConfig != null) {
-                bbbClient.deriveDeterministicRoom(seriesId ?: UUID.randomUUID().toString(), bbbConfig.secret)
-            } else null
 
             for ((idx, occ) in occurrences.withIndex()) {
                 val localId = "lp-${UUID.randomUUID().toString().take(10)}"
@@ -671,7 +754,7 @@ class CanvasApiRepository(
                         "Saved locally in Launch Pad. Canvas calendar API returned: ${postRes.exceptionOrNull()?.message ?: "permission denied"}"
                 }
 
-                val stored = StoredClassConnectEvent(
+                var stored = StoredClassConnectEvent(
                     id = canvasEventId?.let { "calendar_event-$it" } ?: localId,
                     canvasEventId = canvasEventId,
                     title = payload.title,
@@ -687,19 +770,22 @@ class CanvasApiRepository(
                     meetingUrl = payload.meetingUrl,
                     guestEnabled = payload.guestEnabled,
                     guestToken = guestToken,
-                    bbbMeetingId = sharedRoom?.meetingId,
-                    bbbAttendeePw = sharedRoom?.attendeePw,
-                    bbbModeratorPw = sharedRoom?.moderatorPw,
+                    bbbMeetingId = if (payload.meetingType == "bbb") stableRoomKey else null,
                     bbbRecord = payload.bbbRecord,
                     bbbGuestPolicy = payload.bbbGuestPolicy,
                     repeatSummary = payload.repeatSummary,
                     seriesId = seriesId,
                 )
 
-                if (idx == 0 && payload.meetingType == "bbb" && bbbConfig != null && sharedRoom != null) {
-                    val createRes = bbbClient.ensureMeetingCreated(bbbConfig, stored)
+                if (idx == 0 && payload.meetingType == "bbb" && cachedProxyConfig.bbbConfigured) {
+                    val createRes = bbbClient.createMeetingViaProxy(stableRoomKey, stored, hostName)
                     if (createRes.isSuccess) {
                         bbbCreated = true
+                        val created = createRes.getOrNull()
+                        if (!created?.moderatorJoinUrl.isNullOrBlank()) {
+                            moderatorJoinUrl = created?.moderatorJoinUrl
+                            stored = stored.copy(meetingUrl = created?.moderatorJoinUrl)
+                        }
                     } else {
                         bbbError = createRes.exceptionOrNull()?.message
                     }
@@ -711,14 +797,7 @@ class CanvasApiRepository(
 
             prefs.saveStoredEvents(existing)
 
-            val plannerEvents = createdStored.map {
-                it.toPlannerItem(bbbClient, hostName, isModerator = true)
-            }
-            val moderatorJoinUrl = if (payload.meetingType == "bbb" && bbbConfig != null && sharedRoom != null) {
-                bbbClient.buildJoinUrl(bbbConfig, sharedRoom.meetingId, sharedRoom.moderatorPw, hostName, false)
-            } else {
-                payload.meetingUrl
-            }
+            val plannerEvents = createdStored.map { it.toPlannerItem() }
             val guestJoinUrl = guestToken?.let { "canvaslaunchpad://guest/$it" }
 
             CreatedClassConnectResponse(
@@ -738,7 +817,7 @@ class CanvasApiRepository(
     suspend fun deleteClassConnectEvent(event: CanvasPlannerItem, scope: String): List<String> =
         withContext(Dispatchers.IO) {
             val baseUrl = getValidatedCanvasBaseUrl()
-            val token = baseUrl?.let { resolveValidAccessToken(it) }
+            val token = resolveValidAccessToken()
             val stored = prefs.loadStoredEvents()
 
             val toDelete = stored.filter { s ->
@@ -747,7 +826,7 @@ class CanvasApiRepository(
             }
 
             val deletedIds = mutableListOf(event.id)
-            if (baseUrl != null && token != null) {
+            if (baseUrl != null && (token != null || cachedProxyConfig.hasServerToken)) {
                 val canvasIds = buildSet {
                     event.canvasEventId?.let { add(it) }
                     Regex("^calendar_event-(\\d+)$").find(event.id)?.groupValues?.getOrNull(1)?.let { add(it) }
@@ -776,7 +855,7 @@ class CanvasApiRepository(
             startAt = stored.startAt,
             endAt = stored.endAt,
             meetingType = stored.meetingType,
-            bbbConfigured = bbbClient.getValidatedConfig() != null,
+            bbbConfigured = cachedProxyConfig.bbbConfigured,
             hasDirectLink = !stored.meetingUrl.isNullOrBlank(),
             guestPolicy = stored.bbbGuestPolicy,
         )
@@ -785,16 +864,14 @@ class CanvasApiRepository(
     suspend fun joinGuestEvent(token: String, fullName: String): String = withContext(Dispatchers.IO) {
         val stored = prefs.loadStoredEvents().firstOrNull { it.guestToken == token }
             ?: throw IllegalArgumentException("Guest invitation not found or expired.")
-        val bbbConfig = bbbClient.getValidatedConfig()
-        if (stored.meetingType == "bbb" && bbbConfig != null && !stored.bbbMeetingId.isNullOrBlank() && !stored.bbbAttendeePw.isNullOrBlank()) {
-            bbbClient.ensureMeetingCreated(bbbConfig, stored)
-            return@withContext bbbClient.buildJoinUrl(
-                config = bbbConfig,
-                meetingId = stored.bbbMeetingId,
-                password = stored.bbbAttendeePw,
+        if (stored.meetingType == "bbb" && cachedProxyConfig.bbbConfigured && !stored.bbbMeetingId.isNullOrBlank()) {
+            val joinRes = bbbClient.requestJoinUrlViaProxy(
+                stableKey = stored.bbbMeetingId,
                 fullName = fullName,
+                isModerator = false,
                 isGuest = true,
             )
+            if (joinRes.isSuccess) return@withContext joinRes.getOrThrow()
         }
         stored.meetingUrl?.takeIf { it.isNotBlank() }
             ?: stored.htmlUrl.takeIf { it.isNotBlank() }
@@ -831,20 +908,22 @@ class CanvasApiRepository(
         prefs.saveRecordings(next)
     }
 
-    private suspend fun requireAuth(): Pair<String, String> {
+    private suspend fun requireAuth(): Pair<String, String?> {
         val baseUrl = getValidatedCanvasBaseUrl()
-            ?: throw IllegalStateException("CANVAS_BASE_URL is not configured in Settings → Secrets.")
-        val token = resolveValidAccessToken(baseUrl)
-            ?: throw IllegalStateException("Not authenticated with Canvas.")
+            ?: throw IllegalStateException("Canvas backend is not configured yet.")
+        val token = resolveValidAccessToken()
+        if (token == null && !cachedProxyConfig.hasServerToken) {
+            throw IllegalStateException("Not authenticated with Canvas.")
+        }
         return baseUrl to token
     }
 
-    private suspend fun resolveValidAccessToken(baseUrl: String): String? {
+    private suspend fun resolveValidAccessToken(): String? {
         val session = prefs.getOAuthSession()
         if (session != null) {
             val exp = session.expiresAtMs
             if (exp != null && session.refreshToken != null && System.currentTimeMillis() >= exp - TOKEN_REFRESH_BUFFER_MS) {
-                val refreshed = refreshOAuthToken(baseUrl, session.refreshToken)
+                val refreshed = refreshOAuthTokenViaProxy(session.refreshToken)
                 if (refreshed != null) {
                     prefs.saveOAuthSession(refreshed)
                     return refreshed.accessToken
@@ -852,22 +931,20 @@ class CanvasApiRepository(
             }
             return session.accessToken
         }
-        return getPersonalToken()
+        val userConn = prefs.getUserCanvasConnection()
+        if (userConn != null) {
+            cachedUserBaseUrl = userConn.first
+            return userConn.second
+        }
+        return null
     }
 
-    private fun refreshOAuthToken(baseUrl: String, refreshToken: String): OAuthSession? {
-        val clientId = BuildConfig.CANVAS_CLIENT_ID.trim()
-        val clientSecret = BuildConfig.CANVAS_CLIENT_SECRET.trim()
-        if (clientId.isEmpty() || clientSecret.isEmpty()) return null
-        val form = FormBody.Builder()
-            .add("grant_type", "refresh_token")
-            .add("client_id", clientId)
-            .add("client_secret", clientSecret)
-            .add("refresh_token", refreshToken)
-            .build()
+    private fun refreshOAuthTokenViaProxy(refreshToken: String): OAuthSession? {
+        val proxyUrl = getProxyBaseUrl() ?: return null
+        val body = JSONObject().put("refreshToken", refreshToken).toString()
         val req = Request.Builder()
-            .url("$baseUrl/login/oauth2/token")
-            .post(form)
+            .url("$proxyUrl/canvas/oauth/refresh")
+            .post(body.toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
             .build()
         return try {
@@ -884,57 +961,63 @@ class CanvasApiRepository(
         }
     }
 
-    private fun canvasGetObject(baseUrl: String, path: String, token: String): JSONObject {
-        val req = Request.Builder()
-            .url("$baseUrl$path")
-            .header("Authorization", "Bearer $token")
+    private fun buildCanvasUrl(baseUrl: String, path: String, token: String?): String {
+        val proxyUrl = getProxyBaseUrl()
+        val useDirectUserCanvas = !cachedUserBaseUrl.isNullOrBlank() && !token.isNullOrBlank()
+        return if (!useDirectUserCanvas && proxyUrl != null && (token == null || cachedProxyConfig.configured)) {
+            "$proxyUrl/canvas/proxy$path"
+        } else {
+            "$baseUrl$path"
+        }
+    }
+
+    private fun canvasGetObject(baseUrl: String, path: String, token: String?): JSONObject {
+        val builder = Request.Builder()
+            .url(buildCanvasUrl(baseUrl, path, token))
             .header("Accept", "application/json")
-            .build()
-        http.newCall(req).execute().use { resp ->
+        if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
+        http.newCall(builder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw IllegalStateException("Canvas API ${resp.code}: ${resp.message}")
             return JSONObject(body.ifBlank { "{}" })
         }
     }
 
-    private fun canvasGetArray(baseUrl: String, path: String, token: String): JSONArray {
-        val req = Request.Builder()
-            .url("$baseUrl$path")
-            .header("Authorization", "Bearer $token")
+    private fun canvasGetArray(baseUrl: String, path: String, token: String?): JSONArray {
+        val builder = Request.Builder()
+            .url(buildCanvasUrl(baseUrl, path, token))
             .header("Accept", "application/json")
-            .build()
-        http.newCall(req).execute().use { resp ->
+        if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
+        http.newCall(builder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw IllegalStateException("Canvas API ${resp.code}: ${resp.message}")
             return if (body.trim().startsWith("[")) JSONArray(body) else JSONArray()
         }
     }
 
-    private fun canvasPostForm(baseUrl: String, path: String, form: FormBody, token: String): JSONObject {
-        val req = Request.Builder()
-            .url("$baseUrl$path")
+    private fun canvasPostForm(baseUrl: String, path: String, form: FormBody, token: String?): JSONObject {
+        val builder = Request.Builder()
+            .url(buildCanvasUrl(baseUrl, path, token))
             .post(form)
-            .header("Authorization", "Bearer $token")
             .header("Accept", "application/json")
-            .build()
-        http.newCall(req).execute().use { resp ->
+        if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
+        http.newCall(builder.build()).execute().use { resp ->
             val body = resp.body?.string().orEmpty()
             if (!resp.isSuccessful) throw IllegalStateException("Canvas API ${resp.code}: ${resp.message}")
             return JSONObject(body.ifBlank { "{}" })
         }
     }
 
-    private fun canvasDelete(baseUrl: String, path: String, token: String) {
-        val req = Request.Builder()
-            .url("$baseUrl$path")
-            .delete("".toRequestBody("application/json".toMediaType()))
-            .header("Authorization", "Bearer $token")
+    private fun canvasDelete(baseUrl: String, path: String, token: String?) {
+        val builder = Request.Builder()
+            .url(buildCanvasUrl(baseUrl, path, token))
+            .delete("".toRequestBody(JSON_MEDIA_TYPE))
             .header("Accept", "application/json")
-            .build()
-        http.newCall(req).execute().close()
+        if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
+        http.newCall(builder.build()).execute().close()
     }
 
-    private fun verifyAdminAccounts(baseUrl: String, accountsArr: JSONArray, token: String): Boolean {
+    private fun verifyAdminAccounts(baseUrl: String, accountsArr: JSONArray, token: String?): Boolean {
         for (i in 0 until accountsArr.length().coerceAtMost(3)) {
             val accId = accountsArr.getJSONObject(i).optLong("id")
             if (accId <= 0) continue
@@ -1125,23 +1208,7 @@ class CanvasApiRepository(
         )
     }
 
-    private fun StoredClassConnectEvent.toPlannerItem(
-        bbbClient: BigBlueButtonClient,
-        participantName: String,
-        isModerator: Boolean,
-    ): CanvasPlannerItem {
-        val bbbCfg = bbbClient.getValidatedConfig()
-        val resolvedMeetingUrl = if (
-            meetingType == "bbb" &&
-            bbbCfg != null &&
-            !bbbMeetingId.isNullOrBlank() &&
-            (!bbbModeratorPw.isNullOrBlank() || !bbbAttendeePw.isNullOrBlank())
-        ) {
-            val pw = if (isModerator) (bbbModeratorPw ?: bbbAttendeePw!!) else (bbbAttendeePw ?: bbbModeratorPw!!)
-            bbbClient.buildJoinUrl(bbbCfg, bbbMeetingId, pw, participantName, false)
-        } else {
-            meetingUrl
-        }
+    private fun StoredClassConnectEvent.toPlannerItem(): CanvasPlannerItem {
         return CanvasPlannerItem(
             id = id,
             title = title,
@@ -1154,7 +1221,7 @@ class CanvasApiRepository(
             endAt = endAt,
             htmlUrl = htmlUrl,
             meetingType = meetingType,
-            meetingUrl = resolvedMeetingUrl,
+            meetingUrl = meetingUrl,
             guestJoinUrl = guestToken?.let { "canvaslaunchpad://guest/$it" },
             hostName = hostName,
             contextCode = contextCode,

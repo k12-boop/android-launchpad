@@ -55,6 +55,7 @@ import com.example.data.model.ClassRecording
 import com.example.data.model.CreateClassConnectPayload
 import com.example.data.model.CreateClassRecordingPayload
 import com.example.data.model.CreatedClassConnectResponse
+import com.example.ui.components.AdminFeedbackSection
 import com.example.ui.components.CreateEventDialog
 import com.example.ui.components.EventTargetOption
 import com.example.ui.components.SectionKickerBadge
@@ -68,6 +69,7 @@ fun AdminPortalScreen(
     recordings: List<ClassRecording>,
     loading: Boolean,
     connected: Boolean,
+    isFirebaseAdmin: Boolean,
     onRefresh: () -> Unit,
     onCreateEvent: (CreateClassConnectPayload, (Result<CreatedClassConnectResponse>) -> Unit) -> Unit,
     onDeleteEvent: (CanvasPlannerItem, String) -> Unit,
@@ -80,7 +82,9 @@ fun AdminPortalScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
 
-    var subTab by remember { mutableStateOf("overview") } // "overview", "calendar", "recordings"
+    var subTab by remember(connected, isFirebaseAdmin) {
+        mutableStateOf(if (!connected && isFirebaseAdmin) "feedback" else "overview")
+    } // "overview", "calendar", "recordings", "feedback"
     var selectedSubAccountId by remember { mutableStateOf<Long?>(null) }
     var accountMenuOpen by remember { mutableStateOf(false) }
     var teacherSearch by remember { mutableStateOf("") }
@@ -194,11 +198,20 @@ fun AdminPortalScreen(
                         label = { Text("Recordings") },
                         modifier = Modifier.testTag("admin_tab_recordings"),
                     )
+                    FilterChip(
+                        selected = subTab == "feedback",
+                        onClick = { subTab = "feedback" },
+                        label = { Text("Feedback") },
+                        modifier = Modifier.testTag("admin_tab_feedback"),
+                    )
                 }
             }
         }
 
         when {
+            subTab == "feedback" -> {
+                AdminFeedbackSection()
+            }
             !connected -> {
                 Surface(
                     shape = RoundedCornerShape(22.dp),
@@ -207,7 +220,7 @@ fun AdminPortalScreen(
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Text(
-                        text = "Connect a Canvas administrator account to manage sub-accounts, instructors, and school-wide Live Lessons.",
+                        text = "Connect a Canvas administrator account to manage sub-accounts, instructors, and school-wide Live Lessons, or open the Feedback tab to review user feedback.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = lp.textSecondary,
                         modifier = Modifier.padding(24.dp),

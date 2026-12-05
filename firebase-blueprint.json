@@ -1,0 +1,73 @@
+{
+  "entities": {
+    "Feedback": {
+      "title": "Feedback",
+      "description": "User or guest feedback submission from Canvas Launch Pad with logged IP address.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the submitting user, or 'guest' when submitted without a Google account via the backend proxy.",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "submissionMode": {
+          "type": "string",
+          "description": "Whether the feedback was submitted with a Google account or as a guest without a Google account.",
+          "enum": ["google", "guest"]
+        },
+        "submitterLabel": {
+          "type": "string",
+          "description": "Optional display name of the submitter (Google display name or guest-provided name).",
+          "maxLength": 80
+        },
+        "ipAddress": {
+          "type": "string",
+          "description": "Logged IP address of the submitter (IPv4 or IPv6, or 'unavailable' when offline).",
+          "minLength": 1,
+          "maxLength": 45
+        },
+        "category": {
+          "type": "string",
+          "description": "Feedback category.",
+          "enum": ["bug", "feature", "general", "live_lesson"]
+        },
+        "rating": {
+          "type": "integer",
+          "description": "Star rating from 1 to 5.",
+          "minimum": 1,
+          "maximum": 5
+        },
+        "message": {
+          "type": "string",
+          "description": "Feedback message text.",
+          "minLength": 5,
+          "maxLength": 1000
+        },
+        "appVersion": {
+          "type": "string",
+          "description": "App version name at time of submission.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "screen": {
+          "type": "string",
+          "description": "Optional active screen/portal route when feedback was opened.",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the feedback was created (written via FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "submissionMode", "ipAddress", "category", "rating", "message", "appVersion", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/feedback/{feedbackId}": {
+      "schema": { "$ref": "#/entities/Feedback" },
+      "description": "Top-level collection storing Google-authenticated and guest feedback submissions with logged IP addresses. Users can read/list/delete their own records; verified admins can read, list all (including guest submissions and IPs), and delete."
+    }
+  }
+}
