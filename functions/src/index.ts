@@ -19,6 +19,7 @@ const BBB_SECRET = defineSecret('BBB_SECRET');
 const CANVAS_BASE_URL = defineString('CANVAS_BASE_URL', { default: '' });
 const CANVAS_CLIENT_ID = defineString('CANVAS_CLIENT_ID', { default: '' });
 const CANVAS_SCOPES = defineString('CANVAS_SCOPES', { default: '' });
+const PUBLIC_APP_URL = defineString('PUBLIC_APP_URL', { default: '' });
 const BBB_URL = defineString('BBB_URL', {
   default: 'https://livelesson.k12onlineacademy.com/bigbluebutton/',
 });
@@ -215,11 +216,24 @@ export const api = onRequest(
           res.status(400).json({ error: 'Missing authorization code.' });
           return;
         }
+        const allowedRedirectUris = new Set(['canvaslaunchpad://auth/callback']);
+        const publicUrl = PUBLIC_APP_URL.value().trim().replace(/\/+$/, '');
+        if (publicUrl.startsWith('https://')) {
+          allowedRedirectUris.add(`${publicUrl}/auth/callback`);
+        }
+        const resolvedRedirectUri =
+          typeof redirectUri === 'string' && redirectUri.trim()
+            ? redirectUri.trim()
+            : 'canvaslaunchpad://auth/callback';
+        if (!allowedRedirectUris.has(resolvedRedirectUri)) {
+          res.status(400).json({ error: 'Invalid OAuth 2 redirect URI.' });
+          return;
+        }
         const body = new URLSearchParams({
           grant_type: 'authorization_code',
           client_id: clientId,
           client_secret: clientSecret,
-          redirect_uri: typeof redirectUri === 'string' && redirectUri ? redirectUri : 'canvaslaunchpad://auth/callback',
+          redirect_uri: resolvedRedirectUri,
           code: code.trim(),
         });
         const upstream = await fetch(`${baseUrl}/login/oauth2/token`, {

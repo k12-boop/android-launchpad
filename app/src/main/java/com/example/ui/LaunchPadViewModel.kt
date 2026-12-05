@@ -54,6 +54,7 @@ data class LaunchPadUiState(
     val recordings: List<ClassRecording> = emptyList(),
     val loadingDashboard: Boolean = false,
     val loadingPortal: Boolean = false,
+    val connectingOAuth: Boolean = false,
     val syncError: String? = null,
     val authError: String? = null,
     val nowMs: Long = System.currentTimeMillis(),
@@ -319,26 +320,28 @@ class LaunchPadViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun buildOAuthAuthorizeUrl(): Result<String> = runCatching {
-        _uiState.update { it.copy(authError = null) }
-        repository.buildOAuthAuthorizeUrl()
-    }.onFailure { err ->
-        _uiState.update { it.copy(authError = err.message) }
+    fun startOAuthSignIn(onAuthorizeUrl: (String) -> Unit) {
+        if (_uiState.value.connectingOAuth) return
+        viewModelScope.launch {
+            _uiState.update { it.copy(connectingOAuth = true, authError = null) }
+            runCatching { repository.prepareOAuthAuthorizeUrl() }
+                .onSuccess { url ->
+                    _uiState.update { it.copy(connectingOAuth = false) }
+                    onAuthorizeUrl(url)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            connectingOAuth = false,
+                            authError = err.message ?: "Unable to start Canvas OAuth 2 sign-in.",
+                        )
+                    }
+                }
+        }
     }
 
-    fun connectCanvasWithToken(
-        baseUrl: String,
-        token: String,
-        onResult: (Result<Unit>) -> Unit,
-    ) {
-        viewModelScope.launch {
-            val res = repository.connectWithPersonalToken(baseUrl, token)
-            if (res.isSuccess) {
-                hasAutoRouted = false
-                refreshAll()
-            }
-            onResult(res)
-        }
+    fun clearBannerError() {
+        _uiState.update { it.copy(authError = null, syncError = null) }
     }
 
     fun handleDeepLink(uri: Uri) {

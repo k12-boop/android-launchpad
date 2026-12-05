@@ -38,6 +38,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.security.SecureRandom
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -75,13 +76,7 @@ class CanvasApiRepository(
     }
 
     @Volatile
-    private var pendingOAuthState: String? = null
-
-    @Volatile
     private var cachedProxyConfig: ProxyConfigSnapshot = ProxyConfigSnapshot()
-
-    @Volatile
-    private var cachedUserBaseUrl: String? = null
 
     private fun getProxyBaseUrl(): String? =
         BuildConfig.BACKEND_PROXY_URL.trim().trimEnd('/').takeIf {
@@ -111,47 +106,9 @@ class CanvasApiRepository(
     }
 
     fun getValidatedCanvasBaseUrl(): String? {
-        val raw = (cachedUserBaseUrl ?: cachedProxyConfig.canvasBaseUrl ?: BuildConfig.CANVAS_BASE_URL).trim()
+        val raw = (cachedProxyConfig.canvasBaseUrl ?: BuildConfig.CANVAS_BASE_URL).trim()
         return normalizeCanvasUrl(raw)
     }
-
-    suspend fun connectWithPersonalToken(rawBaseUrl: String, rawToken: String): Result<Unit> =
-        withContext(Dispatchers.IO) {
-            val baseUrl = normalizeCanvasUrl(rawBaseUrl)
-                ?: return@withContext Result.failure(
-                    IllegalArgumentException("Enter a valid school Canvas domain (for example, myschool.instructure.com).")
-                )
-            val token = rawToken.trim()
-            if (token.length < 10) {
-                return@withContext Result.failure(
-                    IllegalArgumentException("Enter a valid Canvas access token.")
-                )
-            }
-
-            val req = Request.Builder()
-                .url("$baseUrl/api/v1/users/self/profile")
-                .header("Authorization", "Bearer $token")
-                .header("Accept", "application/json")
-                .build()
-
-            try {
-                http.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        val msg = when (resp.code) {
-                            401 -> "Invalid or expired Canvas access token."
-                            404 -> "Canvas API was not found at $baseUrl."
-                            else -> "Canvas rejected the connection (HTTP ${resp.code})."
-                        }
-                        return@withContext Result.failure(IllegalStateException(msg))
-                    }
-                    cachedUserBaseUrl = baseUrl
-                    prefs.saveUserCanvasConnection(baseUrl, token)
-                    Result.success(Unit)
-                }
-            } catch (e: Exception) {
-                Result.failure(IllegalStateException("Could not reach $baseUrl. Check the school URL and your connection."))
-            }
-        }
 
     fun getRedirectUri(): String {
         val pub = BuildConfig.PUBLIC_APP_URL.trim().trimEnd('/')
@@ -191,46 +148,42 @@ class CanvasApiRepository(
         val proxyCfg = fetchProxyConfig()
         cachedProxyConfig = proxyCfg
 
-        val userConn = prefs.getUserCanvasConnection()
-        cachedUserBaseUrl = userConn?.first
-
         val baseUrl = getValidatedCanvasBaseUrl()
         val domain = baseUrl?.let { Uri.parse(it).host }
         val hasOAuth = proxyCfg.hasOAuth
         val hasServerToken = proxyCfg.hasServerToken
-        val hasUserPersonal = userConn != null
-        val configured = baseUrl != null && (hasOAuth || hasServerToken || hasUserPersonal)
+        val configured = baseUrl != null && (hasOAuth || hasServerToken)
         val oauthSession = prefs.getOAuthSession()
-        val authenticated = baseUrl != null && (oauthSession != null || hasUserPersonal || hasServerToken)
+        val authenticated = baseUrl != null && (oauthSession != null || hasServerToken)
         val activeSessionType = when {
             oauthSession != null -> "oauth"
-            hasUserPersonal -> "personal"
             hasServerToken -> "token"
             else -> "none"
         }
         val authMode = when {
             hasOAuth -> "oauth"
-            hasUserPersonal || hasServerToken -> "token"
+            hasServerToken -> "token"
             else -> "unconfigured"
         }
 
         var roles = CanvasUserRoles()
         var schoolName: String? = null
 
-        if (authenticated && baseUrl != null) {
+        if (authenticated) {
+            val activeBaseUrl = baseUrl!!
             val token = resolveValidAccessToken()
             if (token != null || hasServerToken) {
                 val coursesArr = runCatching {
-                    canvasGetArray(baseUrl, "/api/v1/courses?enrollment_state=active&include[]=account&per_page=50", token)
+                    canvasGetArray(activeBaseUrl, "/api/v1/courses?enrollment_state=active&include[]=account&per_page=50", token)
                 }.getOrNull() ?: JSONArray()
                 val accountsArr = runCatching {
-                    canvasGetArray(baseUrl, "/api/v1/accounts?per_page=20", token)
+                    canvasGetArray(activeBaseUrl, "/api/v1/accounts?per_page=20", token)
                 }.getOrNull() ?: JSONArray()
                 val observeesArr = runCatching {
-                    canvasGetArray(baseUrl, "/api/v1/users/self/observees?per_page=10", token)
+                    canvasGetArray(activeBaseUrl, "/api/v1/users/self/observees?per_page=10", token)
                 }.getOrNull() ?: JSONArray()
 
-                val isAdmin = accountsArr.length() > 0 && verifyAdminAccounts(baseUrl, accountsArr, token)
+                val isAdmin = accountsArr.length() > 0 && verifyAdminAccounts(activeBaseUrl, accountsArr, token)
                 roles = extractRoles(coursesArr, isAdmin, observeesArr)
                 schoolName = resolveSchoolName(coursesArr, accountsArr)
             }
@@ -239,7 +192,7 @@ class CanvasApiRepository(
         CanvasConfigStatus(
             configured = configured,
             hasOAuth = hasOAuth,
-            hasPersonalToken = hasUserPersonal || hasServerToken,
+            hasPersonalToken = hasServerToken,
             authMode = authMode,
             authenticated = authenticated,
             activeSessionType = activeSessionType,
@@ -252,16 +205,19 @@ class CanvasApiRepository(
         )
     }
 
-    fun buildOAuthAuthorizeUrl(): String {
+    suspend fun prepareOAuthAuthorizeUrl(): String = withContext(Dispatchers.IO) {
+        if (!cachedProxyConfig.hasOAuth || cachedProxyConfig.clientId.isNullOrBlank()) {
+            cachedProxyConfig = fetchProxyConfig()
+        }
         val baseUrl = getValidatedCanvasBaseUrl()
-            ?: throw IllegalStateException("Canvas backend is not configured yet.")
+            ?: throw IllegalStateException("Canvas OAuth 2 backend is not configured yet. Deploy the backend proxy with CANVAS_BASE_URL, CANVAS_CLIENT_ID, and CANVAS_CLIENT_SECRET.")
         val clientId = cachedProxyConfig.clientId?.trim().orEmpty()
         if (clientId.isEmpty()) {
-            throw IllegalStateException("Canvas OAuth is not configured on the backend.")
+            throw IllegalStateException("Canvas OAuth 2 is not configured on the backend yet. Set CANVAS_CLIENT_ID and CANVAS_CLIENT_SECRET on your Firebase Functions proxy.")
         }
         val bytes = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val state = bytes.joinToString("") { "%02x".format(it) }
-        pendingOAuthState = state
+        prefs.savePendingOAuthState(state)
 
         val scopes = cachedProxyConfig.scopes.trim()
         val builder = Uri.parse("$baseUrl/login/oauth2/auth").buildUpon()
@@ -272,21 +228,28 @@ class CanvasApiRepository(
         if (scopes.isNotEmpty()) {
             builder.appendQueryParameter("scope", scopes)
         }
-        return builder.build().toString()
+        builder.build().toString()
     }
 
     suspend fun handleOAuthCallback(uri: Uri): Result<Unit> = withContext(Dispatchers.IO) {
         val error = uri.getQueryParameter("error")
         if (!error.isNullOrBlank()) {
-            return@withContext Result.failure(IllegalStateException("Canvas OAuth error: $error"))
+            prefs.savePendingOAuthState(null)
+            return@withContext Result.failure(IllegalStateException("Canvas OAuth 2 error: $error"))
         }
-        val code = uri.getQueryParameter("code")
-            ?: return@withContext Result.failure(IllegalStateException("Missing OAuth authorization code."))
-        val returnedState = uri.getQueryParameter("state")
-        if (pendingOAuthState != null && returnedState != pendingOAuthState) {
-            return@withContext Result.failure(IllegalStateException("OAuth state mismatch. Please retry."))
+        val code = uri.getQueryParameter("code")?.trim().orEmpty()
+        if (code.isEmpty()) {
+            prefs.savePendingOAuthState(null)
+            return@withContext Result.failure(IllegalStateException("Missing OAuth 2 authorization code."))
         }
-        pendingOAuthState = null
+        val returnedState = uri.getQueryParameter("state")?.trim().orEmpty()
+        val expectedState = prefs.consumePendingOAuthState()
+        val stateMatches = expectedState != null &&
+            returnedState.isNotEmpty() &&
+            MessageDigest.isEqual(expectedState.toByteArray(Charsets.UTF_8), returnedState.toByteArray(Charsets.UTF_8))
+        if (!stateMatches) {
+            return@withContext Result.failure(IllegalStateException("OAuth 2 session verification failed or expired. Please tap Connect to try again."))
+        }
 
         val proxyUrl = getProxyBaseUrl()
             ?: return@withContext Result.failure(IllegalStateException("Backend proxy URL is not configured."))
@@ -330,9 +293,8 @@ class CanvasApiRepository(
     }
 
     suspend fun disconnectSession() {
-        cachedUserBaseUrl = null
+        prefs.savePendingOAuthState(null)
         prefs.saveOAuthSession(null)
-        prefs.saveUserCanvasConnection(null, null)
     }
 
     suspend fun fetchDashboard(): CanvasDashboardData = withContext(Dispatchers.IO) {
@@ -919,24 +881,16 @@ class CanvasApiRepository(
     }
 
     private suspend fun resolveValidAccessToken(): String? {
-        val session = prefs.getOAuthSession()
-        if (session != null) {
-            val exp = session.expiresAtMs
-            if (exp != null && session.refreshToken != null && System.currentTimeMillis() >= exp - TOKEN_REFRESH_BUFFER_MS) {
-                val refreshed = refreshOAuthTokenViaProxy(session.refreshToken)
-                if (refreshed != null) {
-                    prefs.saveOAuthSession(refreshed)
-                    return refreshed.accessToken
-                }
+        val session = prefs.getOAuthSession() ?: return null
+        val exp = session.expiresAtMs
+        if (exp != null && session.refreshToken != null && System.currentTimeMillis() >= exp - TOKEN_REFRESH_BUFFER_MS) {
+            val refreshed = refreshOAuthTokenViaProxy(session.refreshToken)
+            if (refreshed != null) {
+                prefs.saveOAuthSession(refreshed)
+                return refreshed.accessToken
             }
-            return session.accessToken
         }
-        val userConn = prefs.getUserCanvasConnection()
-        if (userConn != null) {
-            cachedUserBaseUrl = userConn.first
-            return userConn.second
-        }
-        return null
+        return session.accessToken
     }
 
     private fun refreshOAuthTokenViaProxy(refreshToken: String): OAuthSession? {
@@ -963,8 +917,7 @@ class CanvasApiRepository(
 
     private fun buildCanvasUrl(baseUrl: String, path: String, token: String?): String {
         val proxyUrl = getProxyBaseUrl()
-        val useDirectUserCanvas = !cachedUserBaseUrl.isNullOrBlank() && !token.isNullOrBlank()
-        return if (!useDirectUserCanvas && proxyUrl != null && (token == null || cachedProxyConfig.configured)) {
+        return if (proxyUrl != null && (token == null || cachedProxyConfig.configured)) {
             "$proxyUrl/canvas/proxy$path"
         } else {
             "$baseUrl$path"

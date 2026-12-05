@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -83,7 +84,6 @@ import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.example.ui.components.AddWidgetModal
-import com.example.ui.components.ConnectCanvasDialog
 import com.example.ui.components.CourseDetailSheet
 import com.example.ui.components.CreateEventDialog
 import com.example.ui.components.EventTargetOption
@@ -128,7 +128,6 @@ private fun LaunchPadShell(
     var portalsMenuOpen by remember { mutableStateOf(false) }
     var calendarScheduleOpen by remember { mutableStateOf(false) }
     var feedbackDialogOpen by remember { mutableStateOf(false) }
-    var connectDialogOpen by remember { mutableStateOf(false) }
     var currentFirebaseUser by remember { mutableStateOf(Firebase.auth.currentUser) }
 
     DisposableEffect(Unit) {
@@ -176,7 +175,11 @@ private fun LaunchPadShell(
                     onGoHome = { viewModel.navigate(homeRoute) },
                     onOpenFeedback = { feedbackDialogOpen = true },
                     onToggleDarkMode = { viewModel.toggleDarkMode() },
-                    onConnectCanvas = { connectDialogOpen = true },
+                    onConnectCanvas = {
+                        viewModel.startOAuthSignIn { url ->
+                            SafeUrlHelper.openExternalUrl(context, url)
+                        }
+                    },
                     onDisconnectCanvas = { viewModel.disconnectCanvas() },
                 )
             },
@@ -341,12 +344,27 @@ private fun LaunchPadShell(
                                     .fillMaxWidth()
                                     .padding(horizontal = 16.dp, vertical = 6.dp),
                             ) {
-                                Text(
-                                    text = bannerErr,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = LpRedLive,
-                                    modifier = Modifier.padding(14.dp),
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 14.dp, top = 8.dp, bottom = 8.dp, end = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = bannerErr,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = LpRedLive,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    IconButton(onClick = { viewModel.clearBannerError() }) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Dismiss error",
+                                            tint = LpRedLive,
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -503,22 +521,6 @@ private fun LaunchPadShell(
             onDismiss = { feedbackDialogOpen = false },
         )
     }
-
-    if (connectDialogOpen) {
-        ConnectCanvasDialog(
-            initialCanvasDomain = state.config?.canvasDomain,
-            hasOAuth = state.config?.hasOAuth == true,
-            onOAuthConnect = {
-                viewModel.buildOAuthAuthorizeUrl().onSuccess { url ->
-                    SafeUrlHelper.openExternalUrl(context, url)
-                }
-            },
-            onTokenConnect = { url, token, cb ->
-                viewModel.connectCanvasWithToken(url, token, cb)
-            },
-            onDismiss = { connectDialogOpen = false },
-        )
-    }
 }
 
 @Composable
@@ -650,7 +652,7 @@ private fun LaunchPadTopBar(
                     }
                 }
 
-                if (authenticated && (state.config?.activeSessionType == "oauth" || state.config?.activeSessionType == "personal")) {
+                if (authenticated && state.config?.activeSessionType == "oauth") {
                     IconButton(
                         onClick = onDisconnectCanvas,
                         modifier = Modifier.testTag("topbar_logout_button"),
@@ -664,9 +666,18 @@ private fun LaunchPadTopBar(
                 } else if (!authenticated) {
                     TextButton(
                         onClick = onConnectCanvas,
+                        enabled = !state.connectingOAuth,
                         modifier = Modifier.testTag("topbar_connect_button"),
                     ) {
-                        Text("Connect", color = lp.accentBlue, fontWeight = FontWeight.Bold)
+                        if (state.connectingOAuth) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                color = lp.accentBlue,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        } else {
+                            Text("Connect", color = lp.accentBlue, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

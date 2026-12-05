@@ -45,8 +45,8 @@ class LaunchPadPreferences(private val context: Context) {
         private val KEY_OAUTH_ACCESS_TOKEN = stringPreferencesKey("oauth_access_token")
         private val KEY_OAUTH_REFRESH_TOKEN = stringPreferencesKey("oauth_refresh_token")
         private val KEY_OAUTH_EXPIRES_AT = longPreferencesKey("oauth_expires_at")
-        private val KEY_CANVAS_BASE_URL = stringPreferencesKey("user_canvas_base_url")
-        private val KEY_CANVAS_PERSONAL_TOKEN = stringPreferencesKey("user_canvas_personal_token")
+        private val KEY_PENDING_OAUTH_STATE = stringPreferencesKey("pending_oauth_state")
+        private val KEY_PENDING_OAUTH_STATE_AT = longPreferencesKey("pending_oauth_state_at")
         private val KEY_RECORDINGS = stringPreferencesKey("local_recordings_json")
         private val KEY_EVENTS = stringPreferencesKey("local_cc_events_json")
     }
@@ -137,23 +137,31 @@ class LaunchPadPreferences(private val context: Context) {
         }
     }
 
-    suspend fun getUserCanvasConnection(): Pair<String, String>? {
-        val prefs = context.dataStore.data.first()
-        val url = prefs[KEY_CANVAS_BASE_URL]?.takeIf { it.isNotBlank() } ?: return null
-        val token = prefs[KEY_CANVAS_PERSONAL_TOKEN]?.takeIf { it.isNotBlank() } ?: return null
-        return url to token
-    }
-
-    suspend fun saveUserCanvasConnection(baseUrl: String?, token: String?) {
+    suspend fun savePendingOAuthState(state: String?) {
         context.dataStore.edit { prefs ->
-            if (baseUrl.isNullOrBlank() || token.isNullOrBlank()) {
-                prefs.remove(KEY_CANVAS_BASE_URL)
-                prefs.remove(KEY_CANVAS_PERSONAL_TOKEN)
+            if (state.isNullOrBlank()) {
+                prefs.remove(KEY_PENDING_OAUTH_STATE)
+                prefs.remove(KEY_PENDING_OAUTH_STATE_AT)
             } else {
-                prefs[KEY_CANVAS_BASE_URL] = baseUrl.trim()
-                prefs[KEY_CANVAS_PERSONAL_TOKEN] = token.trim()
+                prefs[KEY_PENDING_OAUTH_STATE] = state
+                prefs[KEY_PENDING_OAUTH_STATE_AT] = System.currentTimeMillis()
             }
         }
+    }
+
+    suspend fun consumePendingOAuthState(maxAgeMs: Long = 15 * 60 * 1000L): String? {
+        var matched: String? = null
+        val now = System.currentTimeMillis()
+        context.dataStore.edit { prefs ->
+            val stored = prefs[KEY_PENDING_OAUTH_STATE]?.takeIf { it.isNotBlank() }
+            val createdAt = prefs[KEY_PENDING_OAUTH_STATE_AT] ?: 0L
+            prefs.remove(KEY_PENDING_OAUTH_STATE)
+            prefs.remove(KEY_PENDING_OAUTH_STATE_AT)
+            if (stored != null && createdAt > 0L && (now - createdAt) in 0L..maxAgeMs) {
+                matched = stored
+            }
+        }
+        return matched
     }
 
     suspend fun loadRecordings(): List<ClassRecording> {
